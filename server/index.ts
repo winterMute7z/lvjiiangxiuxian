@@ -1,11 +1,12 @@
 import "dotenv/config";
 import bcrypt from "bcryptjs";
+import compression from "compression";
 import cookieParser from "cookie-parser";
 import express, { type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { z } from "zod";
 import { db } from "./db.js";
 
@@ -13,10 +14,21 @@ const app = express();
 const port = Number(process.env.PORT || 3001);
 const isProduction = process.env.NODE_ENV === "production";
 const visitorSalt = process.env.VISITOR_HASH_SALT || "fanlv-local-development-salt";
-const uploadsPath = join(process.cwd(), "uploads");
+const publicCacheTtlMs = Math.max(100, Math.min(10_000, Number(process.env.PUBLIC_CACHE_TTL_MS) || 1_000));
+const uploadsPath = resolve(process.env.UPLOADS_PATH || join(process.cwd(), "uploads"));
 mkdirSync(uploadsPath, { recursive: true });
 
+const trustProxy = process.env.TRUST_PROXY;
+if (trustProxy === "true") {
+  app.set("trust proxy", true);
+} else if (trustProxy && /^\d+$/.test(trustProxy)) {
+  app.set("trust proxy", Number(trustProxy));
+} else if (isProduction) {
+  app.set("trust proxy", 1);
+}
+
 app.disable("x-powered-by");
+app.use(compression({ threshold: 1_024 }));
 app.use(express.json({ limit: "256kb" }));
 app.use(cookieParser());
 app.use("/uploads", express.static(uploadsPath, { maxAge: "7d" }));
@@ -62,6 +74,15 @@ const upload = multer({
 
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const feedAttempts = new Map<string, { count: number; resetAt: number }>();
+const rateLimitCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const store of [loginAttempts, feedAttempts]) {
+    for (const [key, value] of store) {
+      if (value.resetAt <= now) store.delete(key);
+    }
+  }
+}, 5 * 60_000);
+rateLimitCleanupTimer.unref();
 
 function hash(value: string) {
   return createHash("sha256").update(value).digest("hex");
@@ -159,6 +180,63 @@ function eventPayload(row: Record<string, unknown>) {
     toRealm: toRealm ? formatRealm(toRealm) : "未知境界",
     toTheme: toRealm?.theme || "qi"
   };
+}
+
+type PublicSharedState = {
+  people: ReturnType<typeof listPeople>;
+  recentEvents: ReturnType<typeof eventPayload>[];
+  updatedAt: string;
+};
+
+let publicStateCache: { expiresAt: number; value: PublicSharedState } | null = null;
+let realmListCache: { expiresAt: number; value: ReturnType<typeof serializeRealm>[] } | null = null;
+
+function serializeRealm(realm: RealmRow) {
+  return {
+    rank: realm.rank,
+    major: realm.major,
+    minor: realm.minor,
+    label: formatRealm(realm),
+    title: realm.title,
+    winsToNext: realm.wins_to_next,
+    theme: realm.theme,
+    enabled: Boolean(realm.enabled)
+  };
+}
+
+function getPublicSharedState() {
+  const now = Date.now();
+  if (publicStateCache && publicStateCache.expiresAt > now) return publicStateCache.value;
+
+  const events = db.prepare(`
+    SELECT e.*, p.name AS person_name
+    FROM realm_events e
+    JOIN people p ON p.id = e.person_id
+    WHERE e.animation_expires_at > ? AND p.deleted_at IS NULL
+    ORDER BY e.happened_at ASC
+  `).all(new Date(now).toISOString()) as Record<string, unknown>[];
+  const value = {
+    people: listPeople(false),
+    recentEvents: events.map(eventPayload),
+    updatedAt: new Date(now).toISOString()
+  };
+  publicStateCache = { expiresAt: now + publicCacheTtlMs, value };
+  return value;
+}
+
+function getRealmList() {
+  const now = Date.now();
+  if (realmListCache && realmListCache.expiresAt > now) return realmListCache.value;
+  const value = (db
+    .prepare("SELECT * FROM realm_stages WHERE enabled = 1 ORDER BY rank ASC")
+    .all() as RealmRow[]).map(serializeRealm);
+  realmListCache = { expiresAt: now + publicCacheTtlMs, value };
+  return value;
+}
+
+function invalidatePublicCache(includeRealms = false) {
+  publicStateCache = null;
+  if (includeRealms) realmListCache = null;
 }
 
 function insertRealmEvent(input: {
@@ -341,7 +419,12 @@ function auth(request: AuthedRequest, response: Response, next: NextFunction) {
 }
 
 app.get("/api/health", (_request, response) => {
-  response.json({ ok: true, time: new Date().toISOString() });
+  try {
+    db.prepare("SELECT 1").get();
+    response.json({ ok: true, time: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ ok: false, time: new Date().toISOString() });
+  }
 });
 
 app.get("/api/public", (request, response) => {
@@ -351,35 +434,18 @@ app.get("/api/public", (request, response) => {
         | { person_id: string }
         | undefined
     : undefined;
-  const events = db.prepare(`
-    SELECT e.*, p.name AS person_name
-    FROM realm_events e
-    JOIN people p ON p.id = e.person_id
-    WHERE e.animation_expires_at > ? AND p.deleted_at IS NULL
-    ORDER BY e.happened_at ASC
-  `).all(new Date().toISOString()) as Record<string, unknown>[];
+  const sharedState = getPublicSharedState();
 
+  response.setHeader("Cache-Control", "private, no-store");
   response.json({
-    people: listPeople(false),
+    ...sharedState,
     fedPersonId: feedRecord?.person_id || null,
-    recentEvents: events.map(eventPayload),
-    updatedAt: new Date().toISOString()
   });
 });
 
 app.get("/api/realms", (_request, response) => {
-  const realms = db
-    .prepare("SELECT * FROM realm_stages WHERE enabled = 1 ORDER BY rank ASC")
-    .all() as RealmRow[];
-  response.json(realms.map((realm) => ({
-    rank: realm.rank,
-    major: realm.major,
-    minor: realm.minor,
-    label: formatRealm(realm),
-    title: realm.title,
-    winsToNext: realm.wins_to_next,
-    theme: realm.theme
-  })));
+  response.setHeader("Cache-Control", "private, max-age=1");
+  response.json(getRealmList());
 });
 
 app.get("/api/people/:id/events", (request, response) => {
@@ -421,6 +487,7 @@ app.post("/api/feed", (request, response) => {
         fedPersonId: result.fedPersonId
       });
     }
+    invalidatePublicCache();
     response.json({
       message: "丹药已入炉，此缘不可更改",
       ...result,
@@ -552,6 +619,7 @@ app.post("/api/admin/people", auth, (request, response) => {
     note: "人物入宗",
     animate: false
   });
+  invalidatePublicCache();
   response.status(201).json({ people: listPeople(true) });
 });
 
@@ -575,6 +643,7 @@ app.put("/api/admin/people/:id", auth, (request, response) => {
     request.params.id
   );
   if (!result.changes) return response.status(404).json({ message: "人物不存在" });
+  invalidatePublicCache();
   response.json({ people: listPeople(true) });
 });
 
@@ -586,6 +655,7 @@ app.post("/api/admin/people/:id/avatar", auth, upload.single("avatar"), (request
     WHERE id = ? AND deleted_at IS NULL
   `).run(avatarUrl, new Date().toISOString(), request.params.id);
   if (!result.changes) return response.status(404).json({ message: "人物不存在" });
+  invalidatePublicCache();
   response.json({ avatarUrl, people: listPeople(true) });
 });
 
@@ -595,6 +665,7 @@ app.delete("/api/admin/people/:id", auth, (request, response) => {
     WHERE id = ? AND deleted_at IS NULL
   `).run(new Date().toISOString(), new Date().toISOString(), request.params.id);
   if (!result.changes) return response.status(404).json({ message: "人物不存在" });
+  invalidatePublicCache();
   response.json({ people: listPeople(true) });
 });
 
@@ -617,6 +688,7 @@ app.post("/api/admin/people/:id/reset", auth, (request, response) => {
 
       return { person, deletedFeeds };
     })();
+    invalidatePublicCache();
     response.json({
       ok: true,
       preserved: { name: result.person.name, avatarUrl: result.person.avatar_url },
@@ -639,6 +711,7 @@ app.post("/api/admin/people/:id/realm", auth, (request, response) => {
       source: "admin",
       note: parsed.data.note || "管理员调整"
     }))();
+    invalidatePublicCache();
     response.json({ people: listPeople(true) });
   } catch (error) {
     response.status(400).json({ message: error instanceof Error ? error.message : "调整失败" });
@@ -674,6 +747,7 @@ app.post("/api/admin/people/:id/win", auth, (request, response) => {
         .run(progress, new Date().toISOString(), person.id);
       return { promoted: false, capped: false };
     })();
+    invalidatePublicCache();
     response.json({ ...result, people: listPeople(true) });
   } catch (error) {
     response.status(400).json({ message: error instanceof Error ? error.message : "记录失败" });
@@ -692,6 +766,7 @@ app.delete("/api/admin/people/:id/win", auth, (request, response) => {
 
     db.prepare("UPDATE people SET win_progress = win_progress - 1, updated_at = ? WHERE id = ?")
       .run(new Date().toISOString(), person.id);
+    invalidatePublicCache();
     response.json({ removed: true, people: listPeople(true) });
   } catch (error) {
     response.status(400).json({ message: error instanceof Error ? error.message : "去掉胜场失败" });
@@ -724,6 +799,7 @@ app.post("/api/admin/people/:id/pills", auth, (request, response) => {
         `).run(nextPills, nextPills, new Date().toISOString(), person.id);
       }
     })();
+    invalidatePublicCache();
     response.json({ people: listPeople(true) });
   } catch (error) {
     response.status(400).json({ message: error instanceof Error ? error.message : "调整失败" });
@@ -762,6 +838,7 @@ app.put("/api/admin/realms/:rank", auth, (request, response) => {
     rank
   );
   if (!result.changes) return response.status(404).json({ message: "境界不存在" });
+  invalidatePublicCache(true);
   response.json({ ok: true });
 });
 
@@ -778,6 +855,7 @@ app.post("/api/admin/events", auth, (request, response) => {
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) return response.status(400).json({ message: "历史记录无效" });
   insertRealmEvent({ ...parsed.data, animate: false });
+  invalidatePublicCache();
   response.status(201).json({ ok: true });
 });
 
@@ -789,23 +867,39 @@ app.put("/api/admin/events/:id", auth, (request, response) => {
     UPDATE realm_events SET note = ?, happened_at = ? WHERE id = ?
   `).run(parsed.data.note, parsed.data.happenedAt, request.params.id);
   if (!result.changes) return response.status(404).json({ message: "记录不存在" });
+  invalidatePublicCache();
   response.json({ ok: true });
 });
 
 app.delete("/api/admin/events/:id", auth, (request, response) => {
   const result = db.prepare("DELETE FROM realm_events WHERE id = ?").run(request.params.id);
   if (!result.changes) return response.status(404).json({ message: "记录不存在" });
+  invalidatePublicCache();
   response.json({ ok: true });
 });
 
 app.delete("/api/admin/events", auth, (_request, response) => {
   const result = db.prepare("DELETE FROM realm_events").run();
+  invalidatePublicCache();
   response.json({ ok: true, deletedCount: result.changes });
 });
 
 const distPath = join(process.cwd(), "dist");
 if (existsSync(distPath)) {
-  app.use(express.static(distPath, { maxAge: "1h", index: false }));
+  app.use(express.static(distPath, {
+    maxAge: "7d",
+    index: false,
+    setHeaders: (response, filePath) => {
+      const fileName = filePath.replace(/\\/g, "/").split("/").pop() || "";
+      if (fileName === "index.html") {
+        response.setHeader("Cache-Control", "no-cache");
+      } else if (/-[A-Za-z0-9_-]{8,}\.(?:css|js)$/.test(fileName)) {
+        response.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      } else {
+        response.setHeader("Cache-Control", "public, max-age=604800");
+      }
+    }
+  }));
   app.use((request, response, next) => {
     if (request.path.startsWith("/api/")) return next();
     response.setHeader("Cache-Control", "no-cache");
@@ -821,6 +915,22 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
   response.status(500).json({ message: "宗门阵法暂时失灵" });
 });
 
-app.listen(port, "0.0.0.0", () => {
+const httpServer = app.listen(port, "0.0.0.0", () => {
   console.log(`Fanlv server listening on http://localhost:${port}`);
 });
+
+let shuttingDown = false;
+function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received, closing Fanlv server`);
+  clearInterval(rateLimitCleanupTimer);
+  httpServer.close(() => {
+    db.close();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+process.once("SIGINT", () => shutdown("SIGINT"));
